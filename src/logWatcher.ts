@@ -3,6 +3,22 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
+const INITIAL_TAIL_BYTES = 32 * 1024; // 32 KB on initial panel open
+const MAX_CHUNK_BYTES = 256 * 1024; // 256 KB max read per tick to avoid OOM/UI stalls
+const MAX_TRACKED_FILES = 16; // LRU cap for polled files
+const SKIP_DIRS = new Set([
+    'node_modules',
+    '.git',
+    'venv',
+    '.venv',
+    '__pycache__',
+    'dist',
+    'build',
+    'out',
+    'chunks',
+    'steps'
+]);
+
 export interface MetricPoint {
     step: number;
     epoch?: number;
@@ -10,7 +26,6 @@ export interface MetricPoint {
     valLoss?: number;
     acc?: number;
     lr?: number;
-    raw: string;
 }
 
 export interface LogChunkEvent {
@@ -21,10 +36,13 @@ export interface LogChunkEvent {
 }
 
 export class TrainingLogWatcher implements vscode.Disposable {
-    private watcher: vscode.FileSystemWatcher | undefined;
+    private disposables: vscode.Disposable[] = [];
     private pollTimer: NodeJS.Timeout | undefined;
     private fileOffsets = new Map<string, number>();
     private stepCounter = 0;
+    private started = false;
+    private disposed = false;
+    private scanInFlight = false;
 
     private readonly onLogChunkEmitter = new vscode.EventEmitter<LogChunkEvent>();
     public readonly onLogChunk = this.onLogChunkEmitter.event;
@@ -32,30 +50,35 @@ export class TrainingLogWatcher implements vscode.Disposable {
     constructor(private readonly logDir: string, private readonly glob: string) { }
 
     public start(): void {
+        if (this.started || this.disposed) {
+            return;
+        }
+        this.started = true;
+
         const baseUri = vscode.Uri.file(this.logDir);
         const pattern = new vscode.RelativePattern(baseUri, this.glob);
 
-        this.watcher = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
-        this.watcher.onDidCreate((uri) => this.readNewBytes(uri.fsPath));
-        this.watcher.onDidChange((uri) => this.readNewBytes(uri.fsPath));
+        const watcher = vscode.workspace.createFileSystemWatcher(pattern, false, false, true);
+        this.disposables.push(
+            watcher,
+            watcher.onDidCreate((uri) => this.readNewBytes(uri.fsPath)),
+            watcher.onDidChange((uri) => this.readNewBytes(uri.fsPath))
+        );
 
-        // Seed with the most recently modified existing log file if present
-        const latest = this.findLatestLog(this.logDir);
-        if (latest) {
-            this.readNewBytes(latest, 32 * 1024); // read last 32KB on initial open
-        }
+        // Seed asynchronously with the most recently modified existing log file if present
+        void this.discoverLatestLog(INITIAL_TAIL_BYTES);
 
         // Fallback poll (some OS/filesystems coalesce append events on background processes)
         let pollTicks = 0;
         this.pollTimer = setInterval(() => {
-            pollTicks += 1;
-            if (pollTicks % 3 === 0) {
-                const newest = this.findLatestLog(this.logDir);
-                if (newest && !this.fileOffsets.has(newest)) {
-                    this.readNewBytes(newest);
-                }
+            if (this.disposed) {
+                return;
             }
-            for (const filePath of this.fileOffsets.keys()) {
+            pollTicks += 1;
+            if (pollTicks % 5 === 0 && !this.scanInFlight) {
+                void this.discoverLatestLog();
+            }
+            for (const filePath of [...this.fileOffsets.keys()]) {
                 this.readNewBytes(filePath);
             }
         }, 1000);
@@ -65,11 +88,46 @@ export class TrainingLogWatcher implements vscode.Disposable {
         return path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
     }
 
+    private async discoverLatestLog(maxInitialTailBytes?: number): Promise<void> {
+        if (this.scanInFlight || this.disposed) {
+            return;
+        }
+        this.scanInFlight = true;
+        try {
+            const newest = await this.findLatestLog(this.logDir);
+            if (!this.disposed && newest && !this.fileOffsets.has(newest)) {
+                this.readNewBytes(newest, maxInitialTailBytes);
+            }
+        } finally {
+            this.scanInFlight = false;
+        }
+    }
+
+    private trackOffset(filePath: string, offset: number): void {
+        // Refresh insertion order for LRU eviction
+        this.fileOffsets.delete(filePath);
+        this.fileOffsets.set(filePath, offset);
+        while (this.fileOffsets.size > MAX_TRACKED_FILES) {
+            const oldestKey = this.fileOffsets.keys().next().value;
+            if (oldestKey !== undefined) {
+                this.fileOffsets.delete(oldestKey);
+            } else {
+                break;
+            }
+        }
+    }
+
     private readNewBytes(filePath: string, maxInitialTailBytes?: number): void {
+        if (this.disposed) {
+            return;
+        }
+
         let stat: fs.Stats;
         try {
             stat = fs.statSync(filePath);
         } catch {
+            // File was deleted or became inaccessible; stop polling it
+            this.fileOffsets.delete(filePath);
             return;
         }
 
@@ -84,9 +142,13 @@ export class TrainingLogWatcher implements vscode.Disposable {
             // File was truncated/rotated
             start = 0;
         }
+        if (stat.size - start > MAX_CHUNK_BYTES) {
+            // Cap single read to prevent large buffer allocations and UI freezes
+            start = stat.size - MAX_CHUNK_BYTES;
+        }
         if (stat.size === start) {
             if (prevOffset === undefined) {
-                this.fileOffsets.set(filePath, stat.size);
+                this.trackOffset(filePath, stat.size);
             }
             return;
         }
@@ -105,7 +167,7 @@ export class TrainingLogWatcher implements vscode.Disposable {
             }
         }
 
-        this.fileOffsets.set(filePath, stat.size);
+        this.trackOffset(filePath, stat.size);
 
         const text = buffer.toString('utf8');
         // Split on \n or \r so tqdm progress bars update cleanly
@@ -152,41 +214,44 @@ export class TrainingLogWatcher implements vscode.Disposable {
             loss: lossMatch ? Number(lossMatch[1]) : undefined,
             valLoss: valLossMatch ? Number(valLossMatch[1]) : undefined,
             acc: accMatch ? Number(accMatch[1]) : undefined,
-            lr: lrMatch ? Number(lrMatch[1]) : undefined,
-            raw: line
+            lr: lrMatch ? Number(lrMatch[1]) : undefined
         };
     }
 
-    private findLatestLog(rootDir: string): string | undefined {
-        if (!fs.existsSync(rootDir)) {
-            return undefined;
-        }
+    private async findLatestLog(rootDir: string): Promise<string | undefined> {
         let latestPath: string | undefined;
         let latestMtime = 0;
+        const requireSystemGenerated = this.glob.includes('.system_generated');
 
-        const walk = (dir: string, depth: number) => {
-            if (depth > 4) {
+        const walk = async (dir: string, depth: number): Promise<void> => {
+            if (depth > 4 || this.disposed) {
                 return;
             }
             let entries: fs.Dirent[];
             try {
-                entries = fs.readdirSync(dir, { withFileTypes: true });
+                entries = await fs.promises.readdir(dir, { withFileTypes: true });
             } catch {
                 return;
             }
             for (const entry of entries) {
+                if (this.disposed) {
+                    return;
+                }
                 const full = path.join(dir, entry.name);
                 if (entry.isDirectory()) {
-                    walk(full, depth + 1);
+                    if (SKIP_DIRS.has(entry.name)) {
+                        continue;
+                    }
+                    await walk(full, depth + 1);
                 } else if (
                     entry.isFile() &&
                     entry.name.endsWith('.log') &&
-                    (!this.glob.includes('.system_generated') || full.includes('.system_generated'))
+                    (!requireSystemGenerated || full.includes('.system_generated'))
                 ) {
                     try {
-                        const mtime = fs.statSync(full).mtimeMs;
-                        if (mtime > latestMtime) {
-                            latestMtime = mtime;
+                        const stat = await fs.promises.stat(full);
+                        if (stat.mtimeMs > latestMtime) {
+                            latestMtime = stat.mtimeMs;
                             latestPath = full;
                         }
                     } catch {
@@ -196,15 +261,21 @@ export class TrainingLogWatcher implements vscode.Disposable {
             }
         };
 
-        walk(rootDir, 0);
+        await walk(rootDir, 0);
         return latestPath;
     }
 
     public dispose(): void {
-        this.watcher?.dispose();
+        this.disposed = true;
         if (this.pollTimer) {
             clearInterval(this.pollTimer);
+            this.pollTimer = undefined;
         }
+        for (const d of this.disposables) {
+            d.dispose();
+        }
+        this.disposables.length = 0;
+        this.fileOffsets.clear();
         this.onLogChunkEmitter.dispose();
     }
 }

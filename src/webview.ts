@@ -123,6 +123,7 @@ export function getWebviewHtml(logDir: string): string {
     const lossLine = document.getElementById('lossLine');
     const valLossLine = document.getElementById('valLossLine');
 
+    const MAX_LOG_LINES = 2000;
     const lossPoints = [];
     const valLossPoints = [];
     let lastFile = '';
@@ -174,13 +175,18 @@ export function getWebviewHtml(logDir: string): string {
         logsEl.appendChild(hdr);
       }
 
+      const linesToRender =
+        msg.lines.length > MAX_LOG_LINES ? msg.lines.slice(-MAX_LOG_LINES) : msg.lines;
       const frag = document.createDocumentFragment();
-      for (const line of msg.lines) {
+      for (const line of linesToRender) {
         const div = document.createElement('div');
         div.textContent = line;
         frag.appendChild(div);
       }
       logsEl.appendChild(frag);
+      while (logsEl.children.length > MAX_LOG_LINES && logsEl.firstChild) {
+        logsEl.removeChild(logsEl.firstChild);
+      }
       logsEl.scrollTop = logsEl.scrollHeight;
 
       for (const m of msg.metrics) {

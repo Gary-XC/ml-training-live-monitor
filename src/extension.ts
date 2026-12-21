@@ -4,6 +4,17 @@ import { getWebviewHtml } from './webview';
 
 let currentPanel: vscode.WebviewPanel | undefined;
 let currentWatcher: TrainingLogWatcher | undefined;
+let panelDisposables: vscode.Disposable[] = [];
+
+function disposePanelResources(): void {
+    currentWatcher?.dispose();
+    currentWatcher = undefined;
+    for (const d of panelDisposables) {
+        d.dispose();
+    }
+    panelDisposables = [];
+    currentPanel = undefined;
+}
 
 export function activate(context: vscode.ExtensionContext): void {
     const disposable = vscode.commands.registerCommand('mlTrainingMonitor.open', () => {
@@ -28,41 +39,37 @@ export function activate(context: vscode.ExtensionContext): void {
         );
 
         currentWatcher = new TrainingLogWatcher(logDir, glob);
-        currentWatcher.onLogChunk((chunk) => {
-            currentPanel?.webview.postMessage({
-                type: 'logChunk',
-                ...chunk
-            });
-        });
+        panelDisposables.push(
+            currentWatcher.onLogChunk((chunk) => {
+                currentPanel?.webview.postMessage({
+                    type: 'logChunk',
+                    ...chunk
+                });
+            })
+        );
 
         let started = false;
-        currentPanel.webview.onDidReceiveMessage(
-            (message) => {
+        panelDisposables.push(
+            currentPanel.webview.onDidReceiveMessage((message) => {
                 if (message?.type === 'ready' && !started) {
                     started = true;
                     currentWatcher?.start();
                 }
-            },
-            null,
-            context.subscriptions
+            })
+        );
+
+        panelDisposables.push(
+            currentPanel.onDidDispose(() => {
+                disposePanelResources();
+            })
         );
 
         currentPanel.webview.html = getWebviewHtml(logDir);
-
-        currentPanel.onDidDispose(
-            () => {
-                currentWatcher?.dispose();
-                currentWatcher = undefined;
-                currentPanel = undefined;
-            },
-            null,
-            context.subscriptions
-        );
     });
 
     context.subscriptions.push(disposable);
 }
 
 export function deactivate(): void {
-    currentWatcher?.dispose();
+    disposePanelResources();
 }

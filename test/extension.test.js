@@ -5,12 +5,12 @@
  * against a simulated VS Code host + Webview DOM and a temporary Antigravity brain directory
  * (`<tmp>/<conversation>/.system_generated/tasks/*.log`) to demonstrate:
  *   - Extension activation and command registration
- *   - Async Webview `ready` handshake and initial log seeding
+ *   - Async Webview `ready` handshake, CSP nonce enforcement, and async initial log seeding
  *   - Live streaming of ANSI-colored & tqdm `\r` ML training logs
  *   - Extraction of epoch, loss, val_loss, accuracy/acc, and lr (including lr-only lines)
  *   - Inline SVG sparkline plotting for loss and val_loss
  *   - Newly created task log files (non-empty and empty-then-appended) and log rotation
- *   - Clear button state reset and clean watcher disposal
+ *   - Bounded DOM log cap (2,000 lines), bounded chunk read cap (256 KB), and leak-free disposal
  *
  * Run with: npm test
  */
@@ -60,33 +60,46 @@ let pendingWebviewBoot = null;
 
 function createWebviewHarness(html, onWebviewPostMessage) {
   const elements = new Map();
-  const makeEl = (id, tag = 'div') => ({
-    id,
-    tag,
-    textContent: '',
-    className: '',
-    children: [],
-    attrs: {},
-    scrollTop: 0,
-    scrollHeight: 0,
-    listeners: {},
-    setAttribute(k, v) { this.attrs[k] = String(v); },
-    getAttribute(k) { return this.attrs[k]; },
-    appendChild(child) {
-      if (child.isFragment) {
-        for (const c of child.children) this.children.push(c);
-      } else {
-        this.children.push(child);
-      }
-      this.scrollHeight = this.children.length * 16;
-    },
-    addEventListener(evt, fn) {
-      (this.listeners[evt] ||= []).push(fn);
-    },
-    click() {
-      for (const fn of this.listeners.click || []) fn();
-    },
-  });
+  const makeEl = (id, tag = 'div') => {
+    const el = {
+      id,
+      tag,
+      _textContent: '',
+      className: '',
+      children: [],
+      attrs: {},
+      scrollTop: 0,
+      scrollHeight: 0,
+      listeners: {},
+      get textContent() { return this._textContent; },
+      set textContent(v) {
+        this._textContent = String(v);
+        if (v === '') this.children = [];
+      },
+      get firstChild() { return this.children[0] || null; },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k]; },
+      appendChild(child) {
+        if (child.isFragment) {
+          for (const c of child.children) this.children.push(c);
+        } else {
+          this.children.push(child);
+        }
+        this.scrollHeight = this.children.length * 16;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+      },
+      addEventListener(evt, fn) {
+        (this.listeners[evt] ||= []).push(fn);
+      },
+      click() {
+        for (const fn of this.listeners.click || []) fn();
+      },
+    };
+    return el;
+  };
 
   for (const id of ['logs', 'activeFile', 'lossLine', 'valLossLine', 'clearBtn', 'mEpoch', 'mLoss', 'mValLoss', 'mAcc', 'mLr']) {
     elements.set(id, makeEl(id));
@@ -156,11 +169,20 @@ const mockVscode = {
         return undefined;
       },
     }),
-    createFileSystemWatcher: () => ({
-      onDidCreate: (fn) => { activeWatcherCallbacks.create = fn; },
-      onDidChange: (fn) => { activeWatcherCallbacks.change = fn; },
-      dispose: () => { activeWatcherCallbacks.disposed = true; },
-    }),
+    createFileSystemWatcher: () => {
+      activeWatcherCallbacks = { create: null, change: null, disposed: false };
+      return {
+        onDidCreate: (fn) => {
+          activeWatcherCallbacks.create = fn;
+          return { dispose: () => { activeWatcherCallbacks.create = null; } };
+        },
+        onDidChange: (fn) => {
+          activeWatcherCallbacks.change = fn;
+          return { dispose: () => { activeWatcherCallbacks.change = null; } };
+        },
+        dispose: () => { activeWatcherCallbacks.disposed = true; },
+      };
+    },
   },
   commands: {
     registerCommand: (name, cb) => {
@@ -214,11 +236,13 @@ Module._load = function (request, parent, isMain) {
   return origLoad.apply(this, arguments);
 };
 
-function runTests() {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runTests() {
   const results = [];
-  const record = (name, fn) => {
+  const record = async (name, fn) => {
     try {
-      fn();
+      await fn();
       results.push({ name, ok: true });
     } catch (err) {
       results.push({ name, ok: false, error: err.message });
@@ -229,27 +253,29 @@ function runTests() {
     const ext = require(path.join(EXTENSION_DIR, 'out', 'extension.js'));
     const context = { subscriptions: [] };
 
-    record('1. Extension activates and registers mlTrainingMonitor.open', () => {
+    await record('1. Extension activates and registers mlTrainingMonitor.open', () => {
       ext.activate(context);
       assert(registeredCommands.has('mlTrainingMonitor.open'), 'Command not registered');
+      assert.strictEqual(context.subscriptions.length, 1);
     });
 
-    record('2. Async webview ready handshake prevents dropped seed messages', () => {
+    await record('2. Async webview ready handshake & async log seed work cleanly', async () => {
       registeredCommands.get('mlTrainingMonitor.open')();
       assert(createdPanel, 'Panel was not created');
       assert.strictEqual(postedMessages.length, 0, 'Messages were posted before webview became ready');
 
       pendingWebviewBoot();
+      await sleep(30);
 
       assert(postedMessages.length === 1 && postedMessages[0].booted, 'Seed message was not delivered after ready');
-      assert.strictEqual(webviewHarness.elements.get('mEpoch').textContent, 1);
+      assert.strictEqual(webviewHarness.elements.get('mEpoch').textContent, '1');
       assert.strictEqual(webviewHarness.elements.get('mLoss').textContent, '0.9123');
       assert.strictEqual(webviewHarness.elements.get('mValLoss').textContent, '0.8800');
       assert.strictEqual(webviewHarness.elements.get('mAcc').textContent, '0.6100');
       assert.strictEqual(webviewHarness.elements.get('mLr').textContent, '0.001');
     });
 
-    record('3. Live append streams ANSI/tqdm lines & updates all 5 metrics + SVG sparkline', () => {
+    await record('3. Live append streams ANSI/tqdm lines & updates all 5 metrics + SVG sparkline', () => {
       fs.appendFileSync(
         seedLog,
         '\x1b[32mEpoch 2/5\x1b[0m: 50%|###| loss=0.6200, acc=0.7500\r' +
@@ -259,7 +285,7 @@ function runTests() {
       activeWatcherCallbacks.change({ fsPath: seedLog });
 
       const els = webviewHarness.elements;
-      assert.strictEqual(els.get('mEpoch').textContent, 2);
+      assert.strictEqual(els.get('mEpoch').textContent, '2');
       assert.strictEqual(els.get('mLoss').textContent, '0.5800');
       assert.strictEqual(els.get('mValLoss').textContent, '0.5400');
       assert.strictEqual(els.get('mAcc').textContent, '0.7900');
@@ -274,17 +300,17 @@ function runTests() {
       assert(logTexts.every((t) => !t.includes('\x1b[')), 'ANSI escape codes were not stripped');
     });
 
-    record('4. LR-only line updates LR card without clobbering other metrics', () => {
+    await record('4. LR-only line updates LR card without clobbering other metrics', () => {
       fs.appendFileSync(seedLog, 'Scheduler: learning_rate=3e-5\n', 'utf8');
       activeWatcherCallbacks.change({ fsPath: seedLog });
 
       const els = webviewHarness.elements;
       assert.strictEqual(els.get('mLr').textContent, '3.00e-5');
       assert.strictEqual(els.get('mLoss').textContent, '0.5800');
-      assert.strictEqual(els.get('mEpoch').textContent, 2);
+      assert.strictEqual(els.get('mEpoch').textContent, '2');
     });
 
-    record('5. New non-empty task log file streams from byte 0 & switches header', () => {
+    await record('5. New non-empty task log file streams from byte 0 & switches header', () => {
       const newLog = path.join(convTasksDir, 'run2.log');
       fs.writeFileSync(newLog, 'Epoch 1/20 loss: 0.4200 val_loss: 0.4500 accuracy: 0.8800 lr: 1e-4\n', 'utf8');
       activeWatcherCallbacks.create({ fsPath: newLog });
@@ -299,7 +325,7 @@ function runTests() {
       );
     });
 
-    record('6. New empty task log file created first, then appended later, streams cleanly', () => {
+    await record('6. New empty task log file created first, then appended later, streams cleanly', () => {
       const emptyLog = path.join(convTasksDir, 'run3.log');
       fs.writeFileSync(emptyLog, '', 'utf8');
       activeWatcherCallbacks.create({ fsPath: emptyLog });
@@ -314,16 +340,40 @@ function runTests() {
       assert.strictEqual(els.get('mLr').textContent, '2.00e-5');
     });
 
-    record('7. File truncation/rotation resets offset and streams new content', () => {
+    await record('7. File truncation/rotation resets offset and streams new content', () => {
       fs.writeFileSync(seedLog, 'Epoch 1/1 loss: 0.1234\n', 'utf8');
       activeWatcherCallbacks.change({ fsPath: seedLog });
       assert.strictEqual(webviewHarness.elements.get('mLoss').textContent, '0.1234');
     });
 
-    record('8. Clear button resets logs, sparklines, and all 5 metric cards', () => {
+    await record('8. Large chunk cap (256 KB) & Webview DOM line cap (2,000) prevent memory bloat', () => {
+      const hugeLog = path.join(convTasksDir, 'huge.log');
+      // Write ~400 KB (~5,000 lines)
+      const lines = [];
+      for (let i = 1; i <= 5000; i++) {
+        lines.push(`step ${i}: ${'x'.repeat(65)} loss: 0.2500`);
+      }
+      fs.writeFileSync(hugeLog, lines.join('\n') + '\n', 'utf8');
+      const beforeMsgCount = postedMessages.length;
+      activeWatcherCallbacks.create({ fsPath: hugeLog });
+
+      assert.strictEqual(postedMessages.length, beforeMsgCount + 1);
+      const lastChunk = postedMessages[postedMessages.length - 1].msg;
+      // 256 KB tail should contain far fewer than all 5,000 lines
+      assert(lastChunk.lines.length < 4000, `Expected 256 KB cap to bound lines, got ${lastChunk.lines.length}`);
+      // DOM node count in #logs must never exceed 2,000
+      const domCount = webviewHarness.elements.get('logs').children.length;
+      assert(domCount <= 2000, `Expected #logs DOM count <= 2000, got ${domCount}`);
+      // Latest line must still be present
+      const lastDomLine = webviewHarness.elements.get('logs').children[domCount - 1].textContent;
+      assert(lastDomLine.includes('step 5000:'), `Expected newest line in DOM, got: ${lastDomLine}`);
+    });
+
+    await record('9. Clear button resets logs, sparklines, and all 5 metric cards', () => {
       const els = webviewHarness.elements;
       els.get('clearBtn').click();
       assert.strictEqual(els.get('logs').textContent, '');
+      assert.strictEqual(els.get('logs').children.length, 0);
       assert.strictEqual(els.get('lossLine').getAttribute('points'), '');
       assert.strictEqual(els.get('valLossLine').getAttribute('points'), '');
       for (const id of ['mEpoch', 'mLoss', 'mValLoss', 'mAcc', 'mLr']) {
@@ -331,9 +381,18 @@ function runTests() {
       }
     });
 
-    record('9. Disposing panel disposes file watcher and poll timer', () => {
+    await record('10. Repeated open/close disposes watcher & does not leak context.subscriptions', async () => {
       createdPanel.dispose();
       assert.strictEqual(activeWatcherCallbacks.disposed, true);
+      assert.strictEqual(context.subscriptions.length, 1, 'Panel disposables leaked into context.subscriptions');
+
+      // Re-open and close again to verify zero accumulation
+      registeredCommands.get('mlTrainingMonitor.open')();
+      pendingWebviewBoot();
+      await sleep(20);
+      createdPanel.dispose();
+      assert.strictEqual(activeWatcherCallbacks.disposed, true);
+      assert.strictEqual(context.subscriptions.length, 1, 'Repeated open/close leaked into context.subscriptions');
     });
   } finally {
     fs.rmSync(tmpBrain, { recursive: true, force: true });
