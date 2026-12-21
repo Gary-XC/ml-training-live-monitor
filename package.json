@@ -1,0 +1,70 @@
+{
+    "name": "ml-training-live-monitor",
+    "displayName": "ML Training Live Monitor",
+    "publisher": "GaryC-246",
+    "description": "Streams ML training task logs live in a Webview panel and extracts metrics (epoch, loss, val_loss, accuracy, lr) with an inline SVG sparkline chart.",
+    "version": "0.1.0",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/Gary-XC/ml-training-live-monitor.git"
+    },
+    "homepage": "https://github.com/Gary-XC/ml-training-live-monitor#readme",
+    "bugs": {
+        "url": "https://github.com/Gary-XC/ml-training-live-monitor/issues"
+    },
+    "engines": {
+        "vscode": "^1.95.0"
+    },
+    "categories": [
+        "Machine Learning",
+        "Visualization"
+    ],
+    "keywords": [
+        "machine-learning",
+        "ml",
+        "training",
+        "logs",
+        "metrics",
+        "sparkline",
+        "pytorch",
+        "tensorflow",
+        "antigravity"
+    ],
+    "main": "./out/extension.js",
+    "activationEvents": [],
+    "contributes": {
+        "commands": [
+            {
+                "command": "mlTrainingMonitor.open",
+                "title": "ML Training Live Monitor: Open Live Log & ML Metrics"
+            }
+        ],
+        "configuration": {
+            "title": "ML Training Live Monitor",
+            "properties": {
+                "mlTrainingMonitor.logDir": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Optional override for the root log directory to watch (defaults to ~/.gemini/antigravity/brain)."
+                },
+                "mlTrainingMonitor.glob": {
+                    "type": "string",
+                    "default": "**/.system_generated/tasks/*.log",
+                    "description": "Glob pattern inside logDir for training log files."
+                }
+            }
+        }
+    },
+    "scripts": {
+        "vscode:prepublish": "npm run compile",
+        "compile": "tsc -p ./",
+        "watch": "tsc -watch -p ./",
+        "test": "npm run compile && node test/extension.test.js"
+    },
+    "devDependencies": {
+        "@types/node": "^20.11.0",
+        "@types/vscode": "^1.95.0",
+        "typescript": "^5.6.0"
+    }
+}
