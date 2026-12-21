@@ -1,5 +1,7 @@
 # ML Training Live Monitor
 
+![ML Training Live Monitor Demo](media/demo.gif)
+
 A lightweight Visual Studio Code extension that watches machine learning training log directories, streams new log lines live into a Webview panel, and extracts key training metrics into a live metrics bar and inline SVG sparkline chart.
 
 Designed for ML workflows running background training tasks (including Antigravity task logs out of the box, or any custom log folder via settings).

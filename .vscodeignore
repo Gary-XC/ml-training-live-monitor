@@ -1,6 +1,7 @@
 .github/**
 .vscode/**
 .vscode-test/**
+media/demo.gif
 src/**
 test/**
 .gitignore
