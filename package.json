@@ -22,13 +22,9 @@
     ],
     "keywords": [
         "machine-learning",
-        "ml",
         "training",
         "logs",
         "metrics",
-        "sparkline",
-        "pytorch",
-        "tensorflow",
         "antigravity"
     ],
     "main": "./out/extension.js",

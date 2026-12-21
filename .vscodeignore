@@ -4,5 +4,7 @@ src/**
 test/**
 .gitignore
 tsconfig.json
+package-lock.json
+*.vsix
 **/*.map
 **/*.ts
