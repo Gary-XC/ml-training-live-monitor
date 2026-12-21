@@ -4,7 +4,7 @@
     "publisher": "GaryC-246",
     "icon": "media/icon.png",
     "description": "Streams ML training task logs live in a Webview panel and extracts metrics (epoch, loss, val_loss, accuracy, lr) with an inline SVG sparkline chart.",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "license": "MIT",
     "repository": {
         "type": "git",
